@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/cluster-api/controllers/clustercache"
 	"sigs.k8s.io/cluster-api/util/conditions"
 	"sigs.k8s.io/cluster-api/util/patch"
+	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -609,7 +610,7 @@ func TestResetCredentialCandidatesInsecureOnly(t *testing.T) {
 func TestAttemptResetWithoutCredentials(t *testing.T) {
 	t.Parallel()
 
-	err := attemptReset(t.Context(), [][]byte{}, Endpoints{"203.0.113.10"})
+	err := attemptReset(t.Context(), [][]byte{}, Endpoints{"203.0.113.10"}, nil, true)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrNoResetCredentials)
 }

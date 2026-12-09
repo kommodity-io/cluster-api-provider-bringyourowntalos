@@ -340,9 +340,13 @@ func (r *ByotMachineReconciler) claimCAS(
 }
 
 // releaseHost resets the claimed host to maintenance and moves it to Releasing
-// so the ByotHost liveness loop returns it to Available. The claimRef is
-// cleared once the reset is issued. It is a no-op when no host is claimed or
-// the host is already gone.
+// so the ByotHost liveness loop returns it to Available. It is a no-op when
+// no host is claimed or the host is already gone.
+//
+// The reset always wipes STATE and EPHEMERAL; a non-empty wipeDevicesOnRelease
+// adds those devices, fails closed (reset error blocks the machine deletion
+// and surfaces a WipeFailed condition), and survives the maintenance bypass
+// as a user-disks-only reset. See releaseReset.
 func (r *ByotMachineReconciler) releaseHost(
 	ctx context.Context,
 	byotMachine *infrav1.ByotMachine,
@@ -365,46 +369,33 @@ func (r *ByotMachineReconciler) releaseHost(
 		return fmt.Errorf("failed to get ByotHost %s: %w", byotMachine.Status.ResolvedHost, err)
 	}
 
-	// Probe the node's actual state instead of the ByotMachine status.
-	// Ready and LastAppliedConfigSHA are set in the same atomic patch
-	// after the apply RPC; a crash or patch conflict between apply and
-	// patch leaves them false with config persisted on the node. A node
-	// in maintenance mode has no config on STATE — safe to release
-	// without reset. A node not in maintenance mode has config applied
-	// and must be reset to wipe STATE + EPHEMERAL.
-	if r.probeMaintenance(ctx, hostEndpoints(host)) {
-		host.Status.Phase = infrav1.HostPhaseAvailable
-		host.Status.ClaimRef = nil
+	wipeDevices := wipeDevicePaths(host)
 
-		err = r.Client.Status().Update(ctx, host)
-		if err != nil {
-			return fmt.Errorf("failed to update ByotHost %s status on release: %w", host.Name, err)
+	err = r.releaseReset(ctx, byotMachine, host, wipeDevices)
+	if err != nil {
+		if len(wipeDevices) > 0 {
+			markWipeFailed(ctx, r.Client, host, err)
 		}
 
-		return nil
-	}
-
-	candidates, err := r.resetCredentialCandidates(ctx, byotMachine)
-	if err != nil {
 		return err
 	}
 
-	endpoints := machineEndpoints(byotMachine)
-
-	err = attemptReset(ctx, candidates, endpoints)
-	if err != nil {
-		return fmt.Errorf("failed to reset host %s (%s): %w", host.Name, endpoints, err)
+	// Clear even when the list was emptied while the deletion was blocked,
+	// so a retry's success never leaves a stale condition behind.
+	if conditions.Get(host, infrav1.HostWipeFailedCondition) != nil {
+		conditions.Delete(host, infrav1.HostWipeFailedCondition)
 	}
 
-	// Reset issued: clear the claim and let the liveness loop flip
-	// Releasing → Available once maintenance answers.
-	host.Status.Phase = infrav1.HostPhaseReleasing
 	host.Status.ClaimRef = nil
 
 	err = r.Client.Status().Update(ctx, host)
 	if err != nil {
 		return fmt.Errorf("failed to update ByotHost %s status on release: %w", host.Name, err)
 	}
+
+	// Reset issued: clear the claim and let the liveness loop flip
+	// Releasing → Available once maintenance answers.
+	host.Status.Phase = infrav1.HostPhaseReleasing
 
 	return nil
 }

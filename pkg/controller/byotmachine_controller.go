@@ -280,9 +280,15 @@ type ByotMachineReconciler struct {
 	// credentials cannot read it (caller falls back to version-change).
 	bootIDAuthenticated func(ctx context.Context, endpoints Endpoints, talosConfig []byte) (string, error)
 
+	// issueReset is the reset seam, injectable in tests. The release path
+	// passes the host's wipe list plus system partitions; the
+	// upgrade-failure path passes an empty list so node data survives an
+	// operator-retried upgrade.
+	issueReset func(ctx context.Context, byotMachine *infrav1.ByotMachine, userDisks []string, wipeSystem bool) error
+
 	// resetAdoptedHost is the upgrade-failure seam, injectable in tests. It
-	// wipes an adopted host to maintenance so a failed-upgrade node leaves the
-	// cluster. See finalizeUpgradeFailure.
+	// wipes an adopted host to maintenance so a failed-upgrade node leaves
+	// the cluster. See finalizeUpgradeFailure.
 	resetAdoptedHost func(ctx context.Context, byotMachine *infrav1.ByotMachine) error
 
 	// applyMachineConfig is the adoption seam, injectable in tests. It
@@ -331,8 +337,15 @@ func NewByotMachineReconciler(client ctrlclient.Client) *ByotMachineReconciler {
 		bootIDAuthenticated:       bootIDAuthenticated,
 		applyMachineConfig:        applyMachineConfig,
 
-		probeMaintenance:   probeMaintenance,
-		probeAuthenticated: probeAuthenticated,
+	reconciler.issueReset = func(ctx context.Context, byotMachine *infrav1.ByotMachine,
+		userDisks []string, wipeSystem bool,
+	) error {
+		candidates, err := reconciler.resetCredentialCandidates(ctx, byotMachine)
+		if err != nil {
+			return err
+		}
+
+		return attemptReset(ctx, candidates, machineEndpoints(byotMachine), userDisks, wipeSystem)
 	}
 
 	reconciler.resetAdoptedHost = func(ctx context.Context, byotMachine *infrav1.ByotMachine) error {
@@ -1030,12 +1043,10 @@ func (r *ByotMachineReconciler) finalizeUpgradeFailure(
 // carries the PKI bundle from its applied config). The ByotHost is not
 // released.
 func (r *ByotMachineReconciler) resetAdoptedHostImpl(ctx context.Context, byotMachine *infrav1.ByotMachine) error {
-	candidates, err := r.resetCredentialCandidates(ctx, byotMachine)
-	if err != nil {
-		return err
-	}
-
-	return attemptReset(ctx, candidates, machineEndpoints(byotMachine))
+	// An empty user-disk list is deliberate: the upgrade-failure reset must
+	// not wipe extra devices, so an operator-retried upgrade finds the
+	// node's data intact.
+	return r.issueReset(ctx, byotMachine, nil, true)
 }
 
 // upgradeInFlight polls for upgrade completion: the host rebooted into the
@@ -1998,11 +2009,15 @@ func (r *ByotMachineReconciler) reconcileDelete(
 
 // attemptReset tries each credential candidate (a nil candidate selects the
 // insecure maintenance client) and returns the last error if all fail.
-func attemptReset(ctx context.Context, candidates [][]byte, endpoints Endpoints) error {
+// wipeSystem and userDisks are passed through to every attempt; see
+// resetMachine for the wipe semantics.
+func attemptReset(ctx context.Context, candidates [][]byte, endpoints Endpoints,
+	userDisks []string, wipeSystem bool,
+) error {
 	var lastErr error
 
 	for _, candidate := range candidates {
-		err := resetMachine(ctx, endpoints, candidate)
+		err := resetMachine(ctx, endpoints, candidate, userDisks, wipeSystem)
 		if err == nil {
 			return nil
 		}

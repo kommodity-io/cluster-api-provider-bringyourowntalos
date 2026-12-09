@@ -184,6 +184,19 @@ type ByotHostSpec struct {
 	// the byot.io/failure-domain label so claim selectors can match it.
 	// +optional
 	FailureDomain *string `json:"failureDomain,omitempty"`
+
+	// WipeDevicesOnRelease lists extra block devices (e.g. /dev/md1,
+	// /dev/nvme2n1) block-wiped by Talos reset when the host is released on
+	// ByotMachine deletion, in addition to the always-wiped STATE and
+	// EPHEMERAL system partitions. Hardware policy: survives claims,
+	// machine-side requests cannot change it; empty/absent = today's
+	// behavior. Fails closed: a reset failure blocks the machine deletion
+	// and surfaces a WipeFailed condition. No wipe on ByotHost deletion.
+	// +kubebuilder:validation:MaxItems=32
+	// +listType=map
+	// +listMapKey=path
+	// +optional
+	WipeDevicesOnRelease []WipeDevice `json:"wipeDevicesOnRelease,omitempty"`
 }
 
 // ByotHostStatus defines the observed state of ByotHost.
@@ -240,6 +253,13 @@ type ByotHostStatus struct {
 	Conditions clusterv1.Conditions `json:"conditions,omitempty"`
 }
 
+// WipeDevice is one block device to wipe when its host is released.
+type WipeDevice struct {
+	// path is the block device path (e.g. /dev/md1, /dev/nvme2n1).
+	// +kubebuilder:validation:Pattern=`^/dev/.+`
+	Path string `json:"path"`
+}
+
 // ByotHost condition types.
 const (
 	// HostDiscoveredCondition is True once discovery has populated the
@@ -250,6 +270,11 @@ const (
 	// False with MaintenanceProbeFailed when the host stops answering the
 	// maintenance API.
 	HostMaintenanceProbeCondition clusterv1.ConditionType = "MaintenanceProbe"
+
+	// HostWipeFailedCondition reports a release reset failure while the
+	// host's wipeDevicesOnRelease list is non-empty: the wipe is never
+	// silently narrowed, deletion blocks and retries until it succeeds.
+	HostWipeFailedCondition clusterv1.ConditionType = "WipeFailed"
 
 	// HostDiscoveryFailedCondition reports a discovery failure.
 	HostDiscoveryFailedCondition clusterv1.ConditionType = "DiscoveryFailed"
