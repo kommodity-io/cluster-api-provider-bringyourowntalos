@@ -92,6 +92,30 @@ spec:
                   x-kubernetes-validations:
                     - message: publicIP is immutable
                       rule: self == oldSelf
+                wipeDevicesOnRelease:
+                  description: |-
+                    WipeDevicesOnRelease lists extra block devices (e.g. /dev/md1,
+                    /dev/nvme2n1) block-wiped by Talos reset when the host is released on
+                    ByotMachine deletion, in addition to the always-wiped STATE and
+                    EPHEMERAL system partitions. Hardware policy: survives claims,
+                    machine-side requests cannot change it; empty/absent = today's
+                    behavior. Fails closed: a reset failure blocks the machine deletion
+                    and surfaces a WipeFailed condition. No wipe on ByotHost deletion.
+                  items:
+                    description: WipeDevice is one block device to wipe when its host is released.
+                    properties:
+                      path:
+                        description: path is the block device path (e.g. /dev/md1, /dev/nvme2n1).
+                        pattern: ^/dev/.+
+                        type: string
+                    required:
+                      - path
+                    type: object
+                  maxItems: 32
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - path
+                  x-kubernetes-list-type: map
               required:
                 - publicIP
               type: object
