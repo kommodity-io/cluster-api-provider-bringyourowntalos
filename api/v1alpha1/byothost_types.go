@@ -185,13 +185,9 @@ type ByotHostSpec struct {
 	// +optional
 	FailureDomain *string `json:"failureDomain,omitempty"`
 
-	// WipeDevicesOnRelease lists extra block devices (e.g. /dev/md1,
-	// /dev/nvme2n1) block-wiped by Talos reset when the host is released on
-	// ByotMachine deletion, in addition to the always-wiped STATE and
-	// EPHEMERAL system partitions. Hardware policy: survives claims,
-	// machine-side requests cannot change it; empty/absent = today's
-	// behavior. Fails closed: a reset failure blocks the machine deletion
-	// and surfaces a WipeFailed condition. No wipe on ByotHost deletion.
+	// WipeDevicesOnRelease lists extra block devices (e.g. /dev/md1) block-wiped
+	// by Talos reset on host release, in addition to the always-wiped STATE and
+	// EPHEMERAL. Hardware policy, machine-side immutable; empty = current behavior.
 	// +kubebuilder:validation:MaxItems=32
 	// +listType=map
 	// +listMapKey=path

@@ -341,13 +341,8 @@ func (r *ByotMachineReconciler) claimCAS(
 }
 
 // releaseHost resets the claimed host to maintenance and moves it to Releasing
-// so the ByotHost liveness loop returns it to Available. It is a no-op when
-// no host is claimed or the host is already gone.
-//
-// The reset always wipes STATE and EPHEMERAL; a non-empty wipeDevicesOnRelease
-// adds those devices, fails closed (reset error blocks the machine deletion
-// and surfaces a WipeFailed condition), and survives the maintenance bypass
-// as a user-disks-only reset. See releaseReset.
+// so the ByotHost liveness loop returns it to Available. No-op when no host is
+// claimed or the host is gone; wipe semantics in releaseReset.
 func (r *ByotMachineReconciler) releaseHost(
 	ctx context.Context,
 	byotMachine *infrav1.ByotMachine,
@@ -398,12 +393,8 @@ func (r *ByotMachineReconciler) releaseHost(
 }
 
 // releaseReset issues the release reset and sets the host phase in place:
-// Releasing when a reset was issued (the liveness loop flips Releasing →
-// Available once maintenance answers), Available when the bypass short-circuited.
-// The bypass skips the system reset for a node already in maintenance — unless
-// the host lists devices to wipe; the policy must survive the bypass, so a
-// user-disks-only reset is issued instead. An adopted node gets the full reset:
-// STATE + EPHEMERAL plus the host's wipe list.
+// Releasing when a reset was issued, Available on the bypass. A node in
+// maintenance skips the system reset unless devices are listed to wipe.
 func (r *ByotMachineReconciler) releaseReset(
 	ctx context.Context,
 	byotMachine *infrav1.ByotMachine,

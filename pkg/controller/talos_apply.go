@@ -513,11 +513,8 @@ func serviceRunning(ctx context.Context, endpoints Endpoints, talosConfig []byte
 }
 
 // resetMachine resets the machine over the Talos API: STATE + EPHEMERAL in
-// wipe mode ALL with wipeSystem, otherwise a user-disks-only reset (mode
-// USER_DISKS). The node validates userDisks (unknown, readonly, or
-// system-disk devices are rejected) and block-wipes them before rebooting
-// into maintenance mode. A nil talosConfig selects the unverified TLS
-// maintenance client.
+// wipe mode ALL with wipeSystem, otherwise user disks only (USER_DISKS). A
+// nil talosConfig selects the unverified TLS maintenance client.
 func resetMachine(ctx context.Context, endpoints Endpoints, talosConfig []byte,
 	userDisks []string, wipeSystem bool,
 ) error {

@@ -282,8 +282,7 @@ type ByotMachineReconciler struct {
 
 	// issueReset is the reset seam, injectable in tests. The release path
 	// passes the host's wipe list plus system partitions; the
-	// upgrade-failure path passes an empty list so node data survives an
-	// operator-retried upgrade.
+	// upgrade-failure path passes an empty list (node data must survive).
 	issueReset func(ctx context.Context, byotMachine *infrav1.ByotMachine, userDisks []string, wipeSystem bool) error
 
 	// resetAdoptedHost is the upgrade-failure seam, injectable in tests. It
