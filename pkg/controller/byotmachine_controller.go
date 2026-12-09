@@ -336,6 +336,9 @@ func NewByotMachineReconciler(client ctrlclient.Client) *ByotMachineReconciler {
 		upgradeMachine:            upgradeMachine,
 		bootIDAuthenticated:       bootIDAuthenticated,
 		applyMachineConfig:        applyMachineConfig,
+		probeMaintenance:          probeMaintenance,
+		probeAuthenticated:        probeAuthenticated,
+	}
 
 	reconciler.issueReset = func(ctx context.Context, byotMachine *infrav1.ByotMachine,
 		userDisks []string, wipeSystem bool,
@@ -1813,7 +1816,6 @@ func filterHostLabels(hostLabels map[string]string) map[string]string {
 
 	return result
 }
-
 
 // isValidLabel reports whether the key and value satisfy Kubernetes label
 // syntax rules (key prefix <= 253, name <= 63, value <= 63, valid char sets).

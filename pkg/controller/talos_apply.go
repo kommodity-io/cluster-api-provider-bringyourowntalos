@@ -541,10 +541,15 @@ func resetMachine(ctx context.Context, endpoints Endpoints, talosConfig []byte,
 	resetCtx, cancel := context.WithTimeout(ctx, resetTimeout)
 	defer cancel()
 
-	err = client.ResetGeneric(resetCtx, &machineapi.ResetRequest{
-		Graceful: false,
-		Reboot:   true,
-		SystemPartitionsToWipe: []*machineapi.ResetPartitionSpec{
+	request := &machineapi.ResetRequest{
+		Graceful:        false,
+		Reboot:          true,
+		UserDisksToWipe: userDisks,
+	}
+
+	if wipeSystem {
+		request.Mode = machineapi.ResetRequest_ALL
+		request.SystemPartitionsToWipe = []*machineapi.ResetPartitionSpec{
 			{Label: talosLabelState, Wipe: true},
 			{Label: talosLabelEphemeral, Wipe: true},
 		}
