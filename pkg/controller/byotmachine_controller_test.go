@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/cluster-api/controllers/clustercache"
 	"sigs.k8s.io/cluster-api/util/conditions"
 	"sigs.k8s.io/cluster-api/util/patch"
+	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -504,6 +505,300 @@ func TestByotMachineReconcileDeleteResetsClaimedHostWhenNodeNotInMaintenance(t *
 	assert.Equal(t, infrav1.HostPhaseClaimed, released.Status.Phase)
 }
 
+// resetCapture records the reset issued through the issueReset seam.
+type resetCapture struct {
+	userDisks  []string
+	wipeSystem bool
+	err        error
+}
+
+func (c *resetCapture) install(r *ByotMachineReconciler) {
+	r.issueReset = func(_ context.Context, _ *infrav1.ByotMachine, userDisks []string, wipeSystem bool) error {
+		c.userDisks = userDisks
+		c.wipeSystem = wipeSystem
+
+		return c.err
+	}
+}
+
+//nolint:unparam // test builder: publicIP parameter documents the host IP
+func newWipeHost(publicIP string, devices ...string) *infrav1.ByotHost {
+	host := newClaimedByotHost(publicIP)
+
+	for _, device := range devices {
+		host.Spec.WipeDevicesOnRelease = append(host.Spec.WipeDevicesOnRelease, infrav1.WipeDevice{Path: device})
+	}
+
+	return host
+}
+
+var (
+	errTestWipeDeviceNotFound = errors.New("reset user disk failed: device /dev/md1 wasn't found")
+	errTestNodeUnreachable    = errors.New("node unreachable")
+)
+
+func TestByotMachineReconcileDeleteResetCarriesHostWipeList(t *testing.T) {
+	t.Parallel()
+
+	scheme := newTestScheme(t)
+
+	err := clusterv1.AddToScheme(scheme)
+	require.NoError(t, err)
+
+	// An adopted node (not in maintenance) with a host wipe list gets the
+	// full release reset: STATE + EPHEMERAL plus every listed device.
+	byotMachine := newAdoptedByotMachine("203.0.113.10", "config-hash")
+	byotMachine.Finalizers = []string{byotMachineFinalizer}
+	host := newWipeHost("203.0.113.10", "/dev/md1", "/dev/nvme2n1")
+
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(byotMachine, host).
+		WithStatusSubresource(byotMachine, host).
+		Build()
+
+	reconciler := NewByotMachineReconciler(client)
+	reconciler.probeMaintenance = func(context.Context, Endpoints) bool { return false }
+
+	capture := &resetCapture{}
+	capture.install(reconciler)
+
+	err = client.Delete(t.Context(), byotMachine)
+	require.NoError(t, err)
+
+	result, err := reconciler.Reconcile(t.Context(), reconcile.Request{
+		NamespacedName: clusterKey(byotMachine),
+	})
+	require.NoError(t, err)
+	assert.Zero(t, result.RequeueAfter)
+
+	assert.Equal(t, []string{"/dev/md1", "/dev/nvme2n1"}, capture.userDisks)
+	assert.True(t, capture.wipeSystem, "release reset wipes system partitions")
+
+	// Machine released, host in Releasing with no claim.
+	deleted := &infrav1.ByotMachine{}
+	err = client.Get(t.Context(), clusterKey(byotMachine), deleted)
+	assert.True(t, apierrors.IsNotFound(err))
+
+	released := &infrav1.ByotHost{}
+	err = client.Get(t.Context(), clusterKey(host), released)
+	require.NoError(t, err)
+	assert.Equal(t, infrav1.HostPhaseReleasing, released.Status.Phase)
+	assert.Nil(t, released.Status.ClaimRef)
+}
+
+func TestByotMachineReconcileDeleteMaintenanceBypassIssuesUserDisksOnlyReset(t *testing.T) {
+	t.Parallel()
+
+	scheme := newTestScheme(t)
+
+	err := clusterv1.AddToScheme(scheme)
+	require.NoError(t, err)
+
+	// The node already answers in maintenance, but the host lists devices
+	// to wipe: the bypass must not skip the policy. A user-disks-only
+	// reset is issued (no system partitions).
+	byotMachine := newByotMachine("203.0.113.10")
+	byotMachine.Finalizers = []string{byotMachineFinalizer}
+	host := newWipeHost("203.0.113.10", "/dev/md1")
+
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(byotMachine, host).
+		WithStatusSubresource(byotMachine, host).
+		Build()
+
+	reconciler := NewByotMachineReconciler(client)
+	reconciler.probeMaintenance = func(context.Context, Endpoints) bool { return true }
+
+	capture := &resetCapture{}
+	capture.install(reconciler)
+
+	err = client.Delete(t.Context(), byotMachine)
+	require.NoError(t, err)
+
+	result, err := reconciler.Reconcile(t.Context(), reconcile.Request{
+		NamespacedName: clusterKey(byotMachine),
+	})
+	require.NoError(t, err)
+	assert.Zero(t, result.RequeueAfter)
+
+	assert.Equal(t, []string{"/dev/md1"}, capture.userDisks)
+	assert.False(t, capture.wipeSystem, "maintenance bypass resets user disks only")
+
+	released := &infrav1.ByotHost{}
+	err = client.Get(t.Context(), clusterKey(host), released)
+	require.NoError(t, err)
+	assert.Equal(t, infrav1.HostPhaseReleasing, released.Status.Phase)
+	assert.Nil(t, released.Status.ClaimRef)
+}
+
+func TestByotMachineReconcileDeleteWipeResetFailureBlocksAndSetsCondition(t *testing.T) {
+	t.Parallel()
+
+	scheme := newTestScheme(t)
+
+	err := clusterv1.AddToScheme(scheme)
+	require.NoError(t, err)
+
+	// Fail-closed: a wipe reset failure keeps the ByotMachine finalizer,
+	// requeues, and surfaces a WipeFailed condition on the host.
+	byotMachine := newAdoptedByotMachine("203.0.113.10", "config-hash")
+	byotMachine.Finalizers = []string{byotMachineFinalizer}
+	host := newWipeHost("203.0.113.10", "/dev/md1")
+
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(byotMachine, host).
+		WithStatusSubresource(byotMachine, host).
+		Build()
+
+	reconciler := NewByotMachineReconciler(client)
+	reconciler.probeMaintenance = func(context.Context, Endpoints) bool { return false }
+
+	capture := &resetCapture{err: errTestWipeDeviceNotFound}
+	capture.install(reconciler)
+
+	err = client.Delete(t.Context(), byotMachine)
+	require.NoError(t, err)
+
+	result, err := reconciler.Reconcile(t.Context(), reconcile.Request{
+		NamespacedName: clusterKey(byotMachine),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, requeueAfterResetIssued, result.RequeueAfter)
+
+	// Deletion blocked: the ByotMachine keeps its finalizer.
+	preserved := &infrav1.ByotMachine{}
+	err = client.Get(t.Context(), clusterKey(byotMachine), preserved)
+	require.NoError(t, err)
+	assert.Contains(t, preserved.Finalizers, byotMachineFinalizer)
+
+	// The host carries the WipeFailed condition naming the reset error.
+	failed := &infrav1.ByotHost{}
+	err = client.Get(t.Context(), clusterKey(host), failed)
+	require.NoError(t, err)
+
+	condition := conditions.Get(failed, infrav1.HostWipeFailedCondition)
+	require.NotNil(t, condition)
+	assert.Equal(t, "ResetFailed", condition.Reason)
+	assert.Contains(t, condition.Message, "/dev/md1 wasn't found")
+	assert.Equal(t, infrav1.HostPhaseClaimed, failed.Status.Phase, "host not released on wipe failure")
+}
+
+func TestByotMachineReconcileDeleteWipeResetFailureRetriesThenClearsCondition(t *testing.T) {
+	t.Parallel()
+
+	scheme := newTestScheme(t)
+
+	err := clusterv1.AddToScheme(scheme)
+	require.NoError(t, err)
+
+	// Transient failure: the first reset fails (condition set, deletion
+	// blocked), the retry succeeds (condition cleared, machine deleted).
+	byotMachine := newAdoptedByotMachine("203.0.113.10", "config-hash")
+	byotMachine.Finalizers = []string{byotMachineFinalizer}
+	host := newWipeHost("203.0.113.10", "/dev/md1")
+
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(byotMachine, host).
+		WithStatusSubresource(byotMachine, host).
+		Build()
+
+	reconciler := NewByotMachineReconciler(client)
+	reconciler.probeMaintenance = func(context.Context, Endpoints) bool { return false }
+
+	var fail bool
+
+	reconciler.issueReset = func(_ context.Context, _ *infrav1.ByotMachine, _ []string, _ bool) error {
+		if fail {
+			fail = false
+
+			return errTestNodeUnreachable
+		}
+
+		return nil
+	}
+
+	err = client.Delete(t.Context(), byotMachine)
+	require.NoError(t, err)
+
+	fail = true
+	result, err := reconcileDeletion(t, reconciler, client, byotMachine)
+	require.NoError(t, err)
+	assert.Equal(t, requeueAfterResetIssued, result.RequeueAfter)
+
+	failed := &infrav1.ByotHost{}
+	err = client.Get(t.Context(), clusterKey(host), failed)
+	require.NoError(t, err)
+	assert.NotNil(t, conditions.Get(failed, infrav1.HostWipeFailedCondition))
+
+	result, err = reconcileDeletion(t, reconciler, client, byotMachine)
+	require.NoError(t, err)
+	assert.Zero(t, result.RequeueAfter)
+
+	deleted := &infrav1.ByotMachine{}
+	err = client.Get(t.Context(), clusterKey(byotMachine), deleted)
+	assert.True(t, apierrors.IsNotFound(err))
+
+	wiped := &infrav1.ByotHost{}
+	err = client.Get(t.Context(), clusterKey(host), wiped)
+	require.NoError(t, err)
+	assert.Nil(t, conditions.Get(wiped, infrav1.HostWipeFailedCondition), "condition cleared on success")
+	assert.Equal(t, infrav1.HostPhaseReleasing, wiped.Status.Phase)
+}
+
+// reconcileDeletion marks the ByotMachine deleted and runs one reconcile;
+// the machine controller's delete path is driven by the DeletionTimestamp.
+func reconcileDeletion(
+	t *testing.T,
+	reconciler *ByotMachineReconciler,
+	client ctrlclient.Client,
+	byotMachine *infrav1.ByotMachine,
+) (ctrl.Result, error) {
+	t.Helper()
+
+	err := client.Delete(t.Context(), byotMachine)
+	require.NoError(t, err)
+
+	return reconciler.Reconcile(t.Context(), reconcile.Request{
+		NamespacedName: clusterKey(byotMachine),
+	})
+}
+
+func TestFinalizeUpgradeFailureResetNeverWipesUserDisks(t *testing.T) {
+	t.Parallel()
+
+	scheme := newTestScheme(t)
+
+	err := clusterv1.AddToScheme(scheme)
+	require.NoError(t, err)
+
+	// The upgrade-failure reset must not wipe the host's listed devices:
+	// an operator-retried upgrade finds the node's data intact.
+	byotMachine := newAdoptedByotMachine("203.0.113.10", "config-hash")
+	byotMachine.Finalizers = []string{byotMachineFinalizer}
+	host := newWipeHost("203.0.113.10", "/dev/md1")
+
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(byotMachine, host).
+		WithStatusSubresource(byotMachine, host).
+		Build()
+
+	reconciler := NewByotMachineReconciler(client)
+
+	capture := &resetCapture{}
+	capture.install(reconciler)
+
+	err = reconciler.resetAdoptedHostImpl(t.Context(), byotMachine)
+	require.NoError(t, err)
+
+	assert.Empty(t, capture.userDisks, "upgrade-failure reset never carries user disks")
+	assert.True(t, capture.wipeSystem)
+}
+
 func TestByotMachineReconcileJoinPreflightFailsWithoutCredentials(t *testing.T) {
 	t.Parallel()
 
@@ -609,7 +904,7 @@ func TestResetCredentialCandidatesInsecureOnly(t *testing.T) {
 func TestAttemptResetWithoutCredentials(t *testing.T) {
 	t.Parallel()
 
-	err := attemptReset(t.Context(), [][]byte{}, Endpoints{"203.0.113.10"})
+	err := attemptReset(t.Context(), [][]byte{}, Endpoints{"203.0.113.10"}, nil, true)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrNoResetCredentials)
 }

@@ -512,11 +512,12 @@ func serviceRunning(ctx context.Context, endpoints Endpoints, talosConfig []byte
 	return false, nil
 }
 
-// resetMachine wipes the machine's STATE and EPHEMERAL system volumes and
-// reboots it into maintenance mode. When talosConfig is nil, an unverified
-// TLS client is used (maintenance mode); otherwise the machine's current
-// configuration credentials authenticate the request.
-func resetMachine(ctx context.Context, endpoints Endpoints, talosConfig []byte) error {
+// resetMachine resets the machine over the Talos API: STATE + EPHEMERAL in
+// wipe mode ALL with wipeSystem, otherwise user disks only (USER_DISKS). A
+// nil talosConfig selects the unverified TLS maintenance client.
+func resetMachine(ctx context.Context, endpoints Endpoints, talosConfig []byte,
+	userDisks []string, wipeSystem bool,
+) error {
 	var (
 		client *talosclient.Client
 		err    error
@@ -537,14 +538,23 @@ func resetMachine(ctx context.Context, endpoints Endpoints, talosConfig []byte) 
 	resetCtx, cancel := context.WithTimeout(ctx, resetTimeout)
 	defer cancel()
 
-	err = client.ResetGeneric(resetCtx, &machineapi.ResetRequest{
-		Graceful: false,
-		Reboot:   true,
-		SystemPartitionsToWipe: []*machineapi.ResetPartitionSpec{
+	request := &machineapi.ResetRequest{
+		Graceful:        false,
+		Reboot:          true,
+		UserDisksToWipe: userDisks,
+	}
+
+	if wipeSystem {
+		request.Mode = machineapi.ResetRequest_ALL
+		request.SystemPartitionsToWipe = []*machineapi.ResetPartitionSpec{
 			{Label: talosLabelState, Wipe: true},
 			{Label: talosLabelEphemeral, Wipe: true},
-		},
-	})
+		}
+	} else {
+		request.Mode = machineapi.ResetRequest_USER_DISKS
+	}
+
+	err = client.ResetGeneric(resetCtx, request)
 	if err != nil {
 		return fmt.Errorf("failed to reset machine: %w", err)
 	}
