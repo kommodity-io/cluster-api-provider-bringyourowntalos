@@ -54,6 +54,9 @@ metadata:
 spec:
   publicIP: "203.0.113.10"
   failureDomain: "par01"
+  wipeDevicesOnRelease: # optional
+    - path: /dev/md1
+    - path: /dev/nvme2n1
 ```
 
 A `ByotMachine` claims a host explicitly or by selector:
